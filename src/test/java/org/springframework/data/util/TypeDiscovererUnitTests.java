@@ -35,6 +35,7 @@ import org.springframework.beans.factory.annotation.Autowire;
 import org.springframework.core.ResolvableType;
 import org.springframework.data.geo.GeoResults;
 import org.springframework.data.repository.Repository;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.util.ReflectionUtils;
 
 /**
@@ -378,6 +379,35 @@ public class TypeDiscovererUnitTests {
 		assertThat(domainType.isAssignableFrom(actualType)).isTrue();
 	}
 
+	@Test // GH-3500
+	void superclassFieldsDoNotHideSubclassFields() {
+
+		TypeDiscoverer<?> discoverer = TypeDiscoverer.ofCached(ResolvableType.forClass(TheOne.class));
+
+		assertThat(discoverer.getProperty("theOne").getType()).isEqualTo(String.class);
+	}
+
+	@Test // CVE-2026-41716
+	@SuppressWarnings("unchecked")
+	void doesNotRetainLookupsOfUnknownProperties() {
+
+		TypeDiscoverer<?> discoverer = new TypeDiscoverer<>(ResolvableType.forClass(Person.class));
+
+		assertThat(discoverer.getProperty("addresses")).isNotNull();
+
+		Lazy<Map<String, TypeInformation<?>>> fields = (Lazy<Map<String, TypeInformation<?>>>) ReflectionTestUtils
+				.getField(discoverer, "fields");
+		int knownProperties = fields.get().size();
+
+		for (int i = 0; i < 10_000; i++) {
+			assertThat(discoverer.getProperty("unknown" + i)).isNull();
+		}
+
+		assertThat(fields.get()).hasSize(knownProperties) //
+				.containsKeys("addresses", "addressIterable") //
+				.doesNotContainKey("unknown0");
+	}
+
 	class Person {
 
 		Addresses addresses;
@@ -485,6 +515,16 @@ public class TypeDiscovererUnitTests {
 	static abstract class SomeType<Self extends SomeType<Self>> {
 
 	}
+
+	static class SuperclassWithProperties {
+		private CharSequence theOne;
+		private String theOther;
+	}
+
+	class TheOne extends SuperclassWithProperties {
+		private String theOne;
+	}
+
 
 	@SuppressWarnings("rawtypes")
 	interface RepoWithRawGenerics extends Repository<SomeType, SomeType> {
