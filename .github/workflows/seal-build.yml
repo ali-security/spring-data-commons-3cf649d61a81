@@ -1,0 +1,82 @@
+# Build and test spring-data-commons on GitHub Actions.
+# Upstream builds on Jenkins (see Jenkinsfile / ci/pipeline.properties): a JDK 17
+# baseline and a JDK 21 "next" leg, both running
+# ./mvnw -s settings.xml clean dependency:list verify -Dsort -B
+# This workflow mirrors those two legs; the JDK 17 leg uploads the release jar.
+
+name: Seal build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    name: JDK ${{ matrix.java }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '17', '21' ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s settings.xml clean verify -Dsort -B -U -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          # Surefire records JUnit 5 assumption aborts without their message; these are the
+          # upstream assumptions behind each class's skips (see the named test sources).
+          ASSUMPTIONS = {
+              'org.springframework.data.util.KotlinReflectionUtilsUnitTests':
+                  '@BeforeEach assumeThat(Version.javaVersion()).isLessThan(9.0) - upstream runs these only on Java 8',
+              'org.springframework.data.querydsl.binding.QuerydslPredicateBuilderUnitTests':
+                  'assumeThat(javaVersion).startsWith("1.8") - "QueryDSL isn\'t Java 11 ready" (querydsl#2151), Java 8 only',
+              'org.springframework.data.mapping.model.ClassGeneratingPropertyAccessorFactoryTests':
+                  'assumeThat(propertyName).isNotEmpty() - the "Class in default package" parameter row has no property to set',
+          }
+          total = failures = errors = skipped = 0
+          skips = []
+          for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml')):
+              root = ET.parse(f).getroot()
+              total += int(root.get('tests', 0))
+              failures += int(root.get('failures', 0))
+              errors += int(root.get('errors', 0))
+              skipped += int(root.get('skipped', 0))
+              for tc in root.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      reason = s.get('message') or (s.text or '').strip() or ASSUMPTIONS.get(tc.get('classname'), 'no reason given by runner')
+                      skips.append(f"SKIPPED {tc.get('classname')}.{tc.get('name')}: {reason}")
+          for line in skips:
+              print(line)
+          print(f"SUREFIRE SUMMARY: tests={total} passed={total - failures - errors - skipped} failures={failures} errors={errors} skipped={skipped}")
+          EOF
+
+      - name: Upload jar
+        if: matrix.java == '17'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-commons-jar
+          path: target/spring-data-commons-3.3.1.jar
+          if-no-files-found: error
